@@ -1,0 +1,296 @@
+import os
+import random
+from datetime import datetime
+
+import gradio as gr
+import numpy as np
+import torch
+from diffusers import AutoencoderKL, DDIMScheduler
+from einops import repeat
+from omegaconf import OmegaConf
+from PIL import Image
+from torchvision import transforms
+from transformers import CLIPVisionModelWithProjection
+
+from src.models.pose_guider import PoseGuider
+from src.models.unet_2d_condition import UNet2DConditionModel
+from src.models.unet_3d import UNet3DConditionModel
+from src.pipelines.pipeline_pose2vid_long import Pose2VideoPipeline
+from src.utils.util import get_fps, read_frames, save_videos_grid
+
+os.environ['CUDA_LAUNCH_BLOCKING'] = "1"
+
+
+def save_video_with_audio(input_video, input_audio, output_video):
+    import subprocess
+    # 构建 ffmpeg 命令
+    ffmpeg_command = [
+        "ffmpeg",
+        "-y",  # 强制覆盖输出文件而不询问
+        "-i", input_video,
+        "-i", input_audio,
+        "-c:v", "copy",
+        "-c:a", "aac",
+        "-strict", "experimental",
+        "-shortest",
+        output_video
+    ]
+    # 运行 ffmpeg 命令
+    subprocess.run(ffmpeg_command, check=True)
+
+
+class AnimateController:
+    def __init__(
+            self,
+            config_path="./configs/prompts/animation.yaml",
+            weight_dtype=torch.float16,
+    ):
+        # Read pretrained weights path from config
+        self.config = OmegaConf.load(config_path)
+        self.pipeline = None
+        self.weight_dtype = weight_dtype
+
+    def animate(
+            self,
+            ref_image,
+            pose_video_path,
+            width=512,
+            height=768,
+            length=24,
+            num_inference_steps=25,
+            cfg=3.5,
+            seed=123,
+    ):
+        generator = torch.manual_seed(seed)
+        if isinstance(ref_image, np.ndarray):
+            ref_image = Image.fromarray(ref_image)
+        if self.pipeline is None:
+            vae = AutoencoderKL.from_pretrained(
+                self.config.pretrained_vae_path,
+            ).to("cuda", dtype=self.weight_dtype)
+
+            reference_unet = UNet2DConditionModel.from_pretrained(
+                self.config.pretrained_base_model_path,
+                subfolder="unet",
+            ).to(dtype=self.weight_dtype, device="cuda")
+
+            inference_config_path = self.config.inference_config
+            infer_config = OmegaConf.load(inference_config_path)
+            denoising_unet = UNet3DConditionModel.from_pretrained_2d(
+                self.config.pretrained_base_model_path,
+                self.config.motion_module_path,
+                subfolder="unet",
+                unet_additional_kwargs=infer_config.unet_additional_kwargs,
+            ).to(dtype=self.weight_dtype, device="cuda")
+
+            pose_guider = PoseGuider(320, block_out_channels=(16, 32, 96, 256)).to(
+                dtype=self.weight_dtype, device="cuda"
+            )
+
+            image_enc = CLIPVisionModelWithProjection.from_pretrained(
+                self.config.image_encoder_path
+            ).to(dtype=self.weight_dtype, device="cuda")
+            sched_kwargs = OmegaConf.to_container(infer_config.noise_scheduler_kwargs)
+            scheduler = DDIMScheduler(**sched_kwargs)
+
+            # load pretrained weights
+            denoising_unet.load_state_dict(
+                torch.load(self.config.denoising_unet_path, map_location="cpu"),
+                strict=False,
+            )
+            reference_unet.load_state_dict(
+                torch.load(self.config.reference_unet_path, map_location="cpu"),
+            )
+            pose_guider.load_state_dict(
+                torch.load(self.config.pose_guider_path, map_location="cpu"),
+            )
+
+            pipe = Pose2VideoPipeline(
+                vae=vae,
+                image_encoder=image_enc,
+                reference_unet=reference_unet,
+                denoising_unet=denoising_unet,
+                pose_guider=pose_guider,
+                scheduler=scheduler,
+            )
+            pipe = pipe.to("cuda", dtype=self.weight_dtype)
+            self.pipeline = pipe
+
+        pose_images = read_frames(pose_video_path)
+        src_fps = get_fps(pose_video_path)
+
+        pose_list = []
+        pose_tensor_list = []
+        pose_transform = transforms.Compose(
+            [transforms.Resize((height, width)), transforms.ToTensor()]
+        )
+        for pose_image_pil in pose_images[:length]:
+            pose_list.append(pose_image_pil)
+            pose_tensor_list.append(pose_transform(pose_image_pil))
+
+        video = self.pipeline(
+            ref_image,
+            pose_list,
+            width=width,
+            height=height,
+            video_length=length,
+            num_inference_steps=num_inference_steps,
+            guidance_scale=cfg,
+            generator=generator,
+        ).videos
+
+        # ref_image_tensor = pose_transform(ref_image)  # (c, h, w)
+        # ref_image_tensor = ref_image_tensor.unsqueeze(1).unsqueeze(0)  # (1, c, 1, h, w)
+        # ref_image_tensor = repeat(
+        #     ref_image_tensor, "b c f h w -> b c (repeat f) h w", repeat=length
+        # )
+        # pose_tensor = torch.stack(pose_tensor_list, dim=0)  # (f, c, h, w)
+        # pose_tensor = pose_tensor.transpose(0, 1)
+        # pose_tensor = pose_tensor.unsqueeze(0)
+        # video = torch.cat([ref_image_tensor, pose_tensor, video], dim=0)
+
+        save_dir = f"./output/gradio"
+        if not os.path.exists(save_dir):
+            os.makedirs(save_dir, exist_ok=True)
+        date_str = datetime.now().strftime("%Y%m%d")
+        time_str = datetime.now().strftime("%H%M")
+        out_path = os.path.join(save_dir, f"{date_str}T{time_str}.mp4")
+        save_videos_grid(
+            video,
+            out_path,
+            n_rows=1,
+            fps=src_fps,
+        )
+
+        torch.cuda.empty_cache()
+
+        # add music
+        out_path_with_audio = os.path.join(save_dir, f"{date_str}T{time_str}_with_audio.mp4")
+        pose_video_name = os.path.basename(pose_video_path)
+        audio_name = pose_video_name.replace("_kps.mp4", ".mp3")
+        audio_path = "/home/ai-test2/AnimateAnyone/test_video_audio"
+        audio_path = os.path.join(audio_path, audio_name)
+        save_video_with_audio(out_path, audio_path, out_path_with_audio)
+        return out_path_with_audio
+
+
+def ui():
+    # model
+    controller = AnimateController()
+
+    with gr.Blocks() as demo:
+        gr.Markdown(
+            """
+            # Moore-AnimateAnyone Demo
+            """
+        )
+        animation = gr.Video(
+            format="mp4",
+            label="Animation Results",
+            height=448,
+            autoplay=True,
+        )
+
+        with gr.Row():
+            reference_image = gr.Image(label="Reference Image")
+            motion_sequence = gr.Video(
+                format="mp4", label="Motion Sequence", height=512
+            )
+            motion_sequence_kps = gr.Video(
+                format="mp4", label="Motion Sequence KPS", height=512
+            )
+
+            with gr.Column():
+                width_slider = gr.Slider(
+                    label="Width", minimum=448, maximum=768, value=640, step=64
+                )
+                height_slider = gr.Slider(
+                    label="Height", minimum=512, maximum=1024, value=960, step=64
+                )
+                length_slider = gr.Slider(
+                    label="Video Length", minimum=15, maximum=120, value=90, step=15
+                )
+                with gr.Row():
+                    seed_textbox = gr.Textbox(label="Seed", value=-1)
+                    seed_button = gr.Button(
+                        value="\U0001F3B2", elem_classes="toolbutton"
+                    )
+                    seed_button.click(
+                        fn=lambda: gr.Textbox.update(value=random.randint(1, 1e8)),
+                        inputs=[],
+                        outputs=[seed_textbox],
+                    )
+                with gr.Row():
+                    sampling_steps = gr.Slider(
+                        label="Sampling steps",
+                        value=15,
+                        info="default: 25",
+                        step=5,
+                        maximum=30,
+                        minimum=10,
+                    )
+                    guidance_scale = gr.Slider(
+                        label="Guidance scale",
+                        value=3.5,
+                        info="default: 3.5",
+                        step=0.5,
+                        maximum=10,
+                        minimum=2.0,
+                    )
+                submit = gr.Button("Animate")
+
+        def read_video(video):
+            return video
+
+        def read_image(image):
+            return Image.fromarray(image)
+
+        # when user uploads a new video
+        motion_sequence.upload(read_video, motion_sequence, motion_sequence)
+        # kps
+        motion_sequence_kps.upload(read_video, motion_sequence_kps, motion_sequence_kps)
+        # when `first_frame` is updated
+        reference_image.upload(read_image, reference_image, reference_image)
+        # when the `submit` button is clicked
+        submit.click(
+            controller.animate,
+            [
+                reference_image,
+                motion_sequence_kps,
+                width_slider,
+                height_slider,
+                length_slider,
+                sampling_steps,
+                guidance_scale,
+                seed_textbox,
+            ],
+            animation,
+        )
+
+        # data
+        ref_img_path = "/home/ai-test2/AnimateAnyone/test-img-0124/d8c95cc4e12f338a7bcd0b02852a841d.jpg"
+        test_data_path = "/home/ai-test2/AnimateAnyone/test_video_15fps"
+        test_kps_path = "/home/ai-test2/AnimateAnyone/test_video_kps"
+        examples_list = []
+        video_path_list = os.listdir(test_data_path)
+        video_path_list.sort()
+        for video_name in video_path_list:
+            print("video_name:", video_name)
+            video_path = os.path.join(test_data_path, video_name)
+            video_name_kps = video_name.split("_15fps.")[0] + "_kps.mp4"
+            video_path_kps = os.path.join(test_kps_path , video_name_kps)
+            examples_list.append([ref_img_path, video_path, video_path_kps])
+        # Examples
+        gr.Markdown("## Examples")
+        gr.Examples(
+            examples=examples_list,
+            inputs=[reference_image, motion_sequence, motion_sequence_kps],
+            outputs=animation,
+        )
+
+    return demo
+
+
+demo = ui()
+demo.launch(debug=True, share=True, max_threads=3, prevent_thread_lock=True, server_name="192.168.71.8",
+            server_port=8888)   # enable_queue=True may not be used
